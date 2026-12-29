@@ -1272,3 +1272,8 @@ The real-process E2E (start, forward, 503 limit, crash recovery) is done. Detail
 
 **日本語**: `Admin/SetupFreeDomain` の `domain` にドット入りの名前(例 home.example.com)、`token` に DNS 編集だけの Cloudflare API トークンを渡すと、DuckDNS と同じ5分間隔の更新ループで A(既存なら AAAA も)を更新します。`ddns` feature が必要。`OPEN_WEB_SERVER_FREE_DOMAINS_PATH` を指定すると登録を保存して再起動後も続けます(トークンを含むので権限 0600)。実アカウントでは未確認。
 **English**: Pass a dotted name (e.g. home.example.com) as `domain` and a DNS-edit-only Cloudflare API token as `token` to `Admin/SetupFreeDomain`; the same 5-minute loop updates A (and AAAA if present). Needs the `ddns` feature. Set `OPEN_WEB_SERVER_FREE_DOMAINS_PATH` to persist registrations across restarts (contains tokens, mode 0600). Not verified with a real account.
+
+## VPS 配備 / VPS deployment (2026-12-29 JST)
+
+**日本語**: Cloudflare 対応版を配備(手元でビルド、VPS ではビルドしない)。機能指定は open-web-server が `ddns,sftp,fastcgi-client,admin-2fa,domain-watchdog`。戻すときは VPS の `/root/bak-20261229-cf/` の実行ファイル(と `pkg/`)を元の場所へ戻して再起動。VPS 上の git のソースは古いまま。再起動後も Cloudflare/DuckDNS の登録を残すには `OPEN_WEB_SERVER_FREE_DOMAINS_PATH` の設定が必要(未設定)。
+**English**: Cloudflare build deployed (built off the VPS). open-web-server features: `ddns,sftp,fastcgi-client,admin-2fa,domain-watchdog`. Roll back by restoring the binaries (and `pkg/`) from `/root/bak-20261229-cf/` and restarting. The git checkouts on the VPS are still old. Set `OPEN_WEB_SERVER_FREE_DOMAINS_PATH` to keep registrations across restarts (not set).
