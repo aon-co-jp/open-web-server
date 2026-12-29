@@ -478,6 +478,9 @@ pub async fn run() -> anyhow::Result<()> {
     // 1件目のドメインとして起動時にシードする(後方互換)。上記の
     // 汎用URLテンプレート方式(`OPEN_WEB_SERVER_DDNS_UPDATE_URL`)と
     // 独立して併存できる。
+    if let Ok(path) = std::env::var("OPEN_WEB_SERVER_FREE_DOMAINS_PATH") {
+        state.free_domains.set_persist_path(path.into()).await;
+    }
     state.free_domains.seed_from_env().await;
     #[cfg(feature = "ddns")]
     free_domain::spawn_if_configured(state.free_domains.clone(), state.power_profile.clone());

@@ -98,7 +98,7 @@ pub async fn setup_free_domain(state: Arc<AppState>, req: Request<Bytes>) -> Res
         // 明示指定しない(DuckDNS側がリクエスト元IPを自動検知する既定挙動に委ねる)。
         // IPv6(AAAA)の反映確認自体は5分間隔の自動更新ループ側で行う
         // (`net::run_loop`、実際に取得できたIPv6を明示的に送る設計はそちら)。
-        match crate::free_domain::update_duckdns(&client, &payload.domain, &payload.token, None, None)
+        match crate::free_domain::update_domain(&client, &payload.domain, &payload.token, None, None)
             .await
         {
             Ok(result) => {
@@ -106,7 +106,7 @@ pub async fn setup_free_domain(state: Arc<AppState>, req: Request<Bytes>) -> Res
                     .free_domains
                     .record_update_result(&payload.domain, result.ok, None, None, result.raw_body.clone())
                     .await;
-                let full_hostname = format!("{}.duckdns.org", payload.domain);
+                let full_hostname = crate::free_domain::full_hostname(&payload.domain);
                 let registered_count = state.free_domains.len().await;
                 let remaining_capacity = MAX_DUCKDNS_DOMAINS.saturating_sub(registered_count);
                 let message = if result.ok {
@@ -120,7 +120,7 @@ pub async fn setup_free_domain(state: Arc<AppState>, req: Request<Bytes>) -> Res
                     )
                 } else {
                     format!(
-                        "DuckDNS側が失敗を返しました('{full_hostname}')。トークンや\
+                        "DNS側が失敗を返しました('{full_hostname}')。トークンや\
                          サブドメイン名を再確認してください。生レスポンス: {}\
                          (登録自体は完了していますが、自動更新も同じ理由で失敗する可能性があります)",
                         result.raw_body

@@ -94,6 +94,18 @@ pub struct DomainRegistry {
     /// ドメインごとの直近の更新試行結果(2026-07-24追加、Android版の
     /// DDNS状態ポーリング表示のために新設)。
     last_update: RwLock<HashMap<String, DomainUpdateStatus>>,
+    /// 登録内容の保存先(任意)。トークンを含むので所有者だけが読める権限で書く。
+    persist_path: RwLock<Option<std::path::PathBuf>>,
+}
+
+/// ドット入りの名前(`*.duckdns.org` 以外)は Cloudflare で管理する自分のドメインとして扱う。
+pub fn is_cloudflare(domain: &str) -> bool {
+    domain.contains('.') && !domain.ends_with(".duckdns.org")
+}
+
+/// 公開される完全なホスト名。
+pub fn full_hostname(domain: &str) -> String {
+    if domain.contains('.') { domain.to_string() } else { format!("{domain}.duckdns.org") }
 }
 
 impl DomainRegistry {
@@ -101,6 +113,50 @@ impl DomainRegistry {
         Self {
             entries: RwLock::new(HashMap::new()),
             last_update: RwLock::new(HashMap::new()),
+            persist_path: RwLock::new(None),
+        }
+    }
+
+    /// 保存先を指定し、あれば読み込む(再起動後も自動更新を続けるため)。
+    pub async fn set_persist_path(&self, path: std::path::PathBuf) {
+        match std::fs::read(&path) {
+            Ok(bytes) => match std::str::from_utf8(&bytes)
+                .ok()
+                .and_then(|t| serde_json::from_str::<HashMap<String, String>>(t).ok())
+            {
+                Some(map) => self.entries.write().await.extend(map.into_iter().take(MAX_DUCKDNS_DOMAINS)),
+                None => {
+                    tracing::warn!("free domains file is unreadable; leaving it untouched: {}", path.display());
+                    return;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("failed to read free domains file: {e}");
+                return;
+            }
+        }
+        *self.persist_path.write().await = Some(path);
+    }
+
+    async fn save(&self) {
+        let Some(path) = self.persist_path.read().await.clone() else { return };
+        let Ok(text) = serde_json::to_string(&*self.entries.read().await) else { return };
+        let tmp = path.with_extension("tmp");
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&tmp)?.write_all(text.as_bytes())?;
+            std::fs::rename(&tmp, &path)
+        };
+        if let Err(e) = write() {
+            tracing::warn!("failed to save free domains file: {e}");
         }
     }
 
@@ -151,6 +207,8 @@ impl DomainRegistry {
             return Err(FreeDomainError::CapacityExceeded(guard.len()));
         }
         guard.insert(domain, token);
+        drop(guard);
+        self.save().await;
         Ok(())
     }
 
@@ -162,6 +220,7 @@ impl DomainRegistry {
         }
         drop(guard);
         self.last_update.write().await.remove(domain);
+        self.save().await;
         Ok(())
     }
 
@@ -173,7 +232,7 @@ impl DomainRegistry {
             .keys()
             .map(|domain| RegisteredDomainSummary {
                 domain: domain.clone(),
-                full_hostname: format!("{domain}.duckdns.org"),
+                full_hostname: full_hostname(domain),
                 last_update: status_guard.get(domain).cloned(),
             })
             .collect();
@@ -293,6 +352,95 @@ mod net {
         Ok(DuckDnsUpdateResult { ok, raw_body: body })
     }
 
+    const CLOUDFLARE_API: &str = "https://api.cloudflare.com/client/v4";
+
+    /// 名前の形に応じて DuckDNS か Cloudflare を更新する。
+    pub async fn update_domain(
+        client: &reqwest::Client,
+        domain: &str,
+        token: &str,
+        ip: Option<&str>,
+        ipv6: Option<&str>,
+    ) -> Result<DuckDnsUpdateResult, String> {
+        if !is_cloudflare(domain) {
+            return update_duckdns(client, domain, token, ip, ipv6).await.map_err(|e| e.without_url().to_string());
+        }
+        let ip = match ip {
+            Some(ip) => ip.to_string(),
+            None => fetch_current_ip(client).await.map_err(|e| e.without_url().to_string())?,
+        };
+        Ok(match update_cloudflare_at(client, CLOUDFLARE_API, domain, token, &ip, ipv6).await {
+            Ok(done) => DuckDnsUpdateResult { ok: true, raw_body: done },
+            Err(e) => DuckDnsUpdateResult { ok: false, raw_body: e },
+        })
+    }
+
+    async fn cf_call(req: reqwest::RequestBuilder, token: &str) -> Result<serde_json::Value, String> {
+        let resp = req.bearer_auth(token).send().await.map_err(|e| format!("Cloudflare: {}", e.without_url()))?;
+        let status = resp.status().as_u16();
+        let text = resp.text().await.map_err(|e| format!("Cloudflare: {}", e.without_url()))?;
+        let v: serde_json::Value = serde_json::from_str(&text).map_err(|_| format!("Cloudflare HTTP {status}: not JSON"))?;
+        if v["success"].as_bool() == Some(true) {
+            Ok(v["result"].clone())
+        } else {
+            Err(format!("Cloudflare HTTP {status}: {}", v["errors"][0]["message"].as_str().unwrap_or("unknown error")))
+        }
+    }
+
+    fn cf_id(v: &serde_json::Value) -> Option<&str> {
+        v["id"].as_str().filter(|s| !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+    }
+
+    /// A レコードを作成/更新する。AAAA は既にある場合だけ更新する。
+    pub(crate) async fn update_cloudflare_at(
+        client: &reqwest::Client,
+        api: &str,
+        name: &str,
+        token: &str,
+        ip: &str,
+        ipv6: Option<&str>,
+    ) -> Result<String, String> {
+        let labels: Vec<&str> = name.split('.').collect();
+        let valid = labels.len() >= 2
+            && labels.iter().all(|l| !l.is_empty() && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        if !valid {
+            return Err("invalid domain name".to_string());
+        }
+        // ゾーンは名前の後ろ側から長い順に探す。
+        let mut zone_id = None;
+        for i in 0..labels.len() - 1 {
+            let zones = cf_call(client.get(format!("{api}/zones?name={}", labels[i..].join("."))), token).await?;
+            if let Some(id) = cf_id(&zones[0]) {
+                zone_id = Some(id.to_string());
+                break;
+            }
+        }
+        let zone_id = zone_id.ok_or("zone not found (check the token scope)")?;
+        let url = format!("{api}/zones/{zone_id}/dns_records");
+        let mut done = Vec::new();
+        for (kind, value) in [("A", Some(ip)), ("AAAA", ipv6)] {
+            let Some(value) = value else { continue };
+            let records = cf_call(client.get(format!("{url}?type={kind}&name={name}")), token).await?;
+            match records.as_array().map(Vec::as_slice) {
+                Some([]) if kind == "A" => {
+                    let body = serde_json::json!({"type": kind, "name": name, "content": value, "ttl": 1, "proxied": false});
+                    cf_call(client.post(&url).header("content-type", "application/json").body(body.to_string()), token).await?;
+                    done.push(format!("{kind} created"));
+                }
+                Some([]) => {}
+                Some([r]) if r["content"].as_str() == Some(value) => done.push(format!("{kind} unchanged")),
+                Some([r]) => {
+                    let id = cf_id(r).ok_or("unexpected record id")?;
+                    let body = serde_json::json!({ "content": value });
+                    cf_call(client.patch(format!("{url}/{id}")).header("content-type", "application/json").body(body.to_string()), token).await?;
+                    done.push(format!("{kind} updated"));
+                }
+                _ => return Err(format!("several {kind} records share this name; fix them in Cloudflare first")),
+            }
+        }
+        Ok(format!("OK {}", done.join(", ")))
+    }
+
     async fn fetch_current_ip(client: &reqwest::Client) -> Result<String, reqwest::Error> {
         let text = client.get(IP_ECHO_URL).send().await?.text().await?;
         Ok(text.trim().to_string())
@@ -364,10 +512,11 @@ mod net {
                             let mut all_ok = true;
                             let mut ipv6_all_ok = current_ipv6.is_some();
                             for (domain, token) in &domains {
-                                match update_duckdns(&client, domain, token, Some(&ip), current_ipv6.as_deref()).await {
+                                match update_domain(&client, domain, token, Some(&ip), current_ipv6.as_deref()).await {
                                     Ok(result) if result.ok => {
                                         tracing::info!(
-                                            "DuckDNS: update succeeded ({domain}.duckdns.org -> {ip}{})",
+                                            "DDNS: update succeeded ({} -> {ip}{})",
+                                            full_hostname(domain),
                                             current_ipv6.as_deref().map(|v6| format!(", ipv6={v6}")).unwrap_or_default()
                                         );
                                         registry
@@ -413,7 +562,7 @@ mod net {
 }
 
 #[cfg(feature = "ddns")]
-pub use net::{spawn_if_configured, update_duckdns};
+pub use net::{spawn_if_configured, update_domain};
 
 #[cfg(test)]
 mod tests {
@@ -470,6 +619,41 @@ mod tests {
 
         let err = registry.remove("alpha").await.expect_err("already removed");
         assert!(matches!(err, FreeDomainError::NotFound(d) if d == "alpha"));
+    }
+
+    #[tokio::test]
+    async fn registrations_survive_restart() {
+        let path = std::env::temp_dir().join(format!("free-domains-{}.json", std::process::id()));
+        let first = DomainRegistry::new();
+        first.set_persist_path(path.clone()).await;
+        first.register("home.example.com".into(), "t".into()).await.unwrap();
+        let second = DomainRegistry::new();
+        second.set_persist_path(path.clone()).await;
+        assert_eq!(second.list().await[0].full_hostname, "home.example.com");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(feature = "ddns")]
+    #[tokio::test]
+    async fn cloudflare_creates_a_record_in_the_matching_zone() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let ok = |result: serde_json::Value| {
+            ResponseTemplate::new(200).set_body_string(serde_json::json!({"success": true, "result": result}).to_string())
+        };
+        Mock::given(method("GET")).and(path("/zones")).and(query_param("name", "home.example.com"))
+            .respond_with(ok(serde_json::json!([]))).mount(&server).await;
+        Mock::given(method("GET")).and(path("/zones")).and(query_param("name", "example.com"))
+            .respond_with(ok(serde_json::json!([{"id": "z1"}]))).mount(&server).await;
+        Mock::given(method("GET")).and(path("/zones/z1/dns_records"))
+            .respond_with(ok(serde_json::json!([]))).mount(&server).await;
+        Mock::given(method("POST")).and(path("/zones/z1/dns_records"))
+            .respond_with(ok(serde_json::json!({"id": "r1"}))).expect(1).mount(&server).await;
+        let done = net::update_cloudflare_at(&reqwest::Client::new(), &server.uri(), "home.example.com", "t", "203.0.113.5", None)
+            .await
+            .unwrap();
+        assert_eq!(done, "OK A created");
     }
 
     #[tokio::test]
