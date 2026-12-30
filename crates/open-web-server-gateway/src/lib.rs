@@ -610,7 +610,7 @@ pub async fn run() -> anyhow::Result<()> {
 
             #[cfg(feature = "domain-watchdog")]
             let ai_advisor: Option<Arc<dyn domain_watchdog::AiAdvisor>> =
-                std::env::var("ARUARU_LLM_ENDPOINT")
+                std::env::var("GTR_URL").or_else(|_| std::env::var("ARUARU_LLM_ENDPOINT"))
                     .ok()
                     .map(|endpoint| Arc::new(domain_watchdog::AruaruLlmAdvisor::new(endpoint)) as Arc<dyn domain_watchdog::AiAdvisor>);
             #[cfg(not(feature = "domain-watchdog"))]

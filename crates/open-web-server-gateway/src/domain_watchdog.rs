@@ -315,7 +315,7 @@ pub trait AiAdvisor: Send + Sync {
     async fn diagnose(&self, host: &str, detail: &str) -> Option<String>;
 }
 
-/// 実運用向けの`AiAdvisor`実装: `aruaru-llm`の`POST /v1/chat`へ問い合わせる。
+/// 実運用向けの`AiAdvisor`実装: `aruaru-llm`の`POST /aruaru_llm.Llm/Chat`へ問い合わせる(呼び先は open-gtr の `gtr api`)。
 /// 到達不能・タイムアウトはエラーにせず`None`を返す(補助的診断のため
 /// 権威パスをブロックしない、既存の`DbStateReader`等と同じ設計方針)。
 #[cfg(feature = "domain-watchdog")]
@@ -342,7 +342,7 @@ impl AiAdvisor for AruaruLlmAdvisor {
             "ドメイン{host}のヘルスチェックで異常を検知しました。詳細: {detail}。\
              考えられる原因と対応を日本語で一言(50文字程度)で教えてください。"
         );
-        let url = format!("{}/v1/chat", self.endpoint.trim_end_matches('/'));
+        let url = format!("{}/aruaru_llm.Llm/Chat", self.endpoint.trim_end_matches('/'));
         let resp = tokio::time::timeout(
             Duration::from_secs(5),
             self.client
